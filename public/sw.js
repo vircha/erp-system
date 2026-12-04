@@ -29,7 +29,8 @@
 //v65：小票数字「6 / 8」难辨识改造（数字区竖线分区 + 整块加粗 + 合计金额倍宽 GS ! 0x01）
 //v66：修预览端「优惠后金额」中文标签被横向拉伸压扁（只有数字才倍宽）
 //v67：退货单单品折扣放开为可协商调整（单价仍锁历史成交价）+ 报表中心补退货金额/退货率/经营建议
-const CACHE = 'erp-shell-v81';   // v74: 注册隐私修复（去套账列表/改邀请码）+ 登录卡色差   // v50: 客户下单员多门店（门店切换器 + 门店多选授权 + 按当前门店取历史价）
+//v94：各板块下拉刷新（订单页除外）+ 离线操作队列（断网写操作自动入队，「设置 → 离线同步」按板块卡片上传）
+const CACHE = 'erp-shell-v94';   // v94: 下拉刷新 + 离线同步队列   // v74: 注册隐私修复（去套账列表/改邀请码）+ 登录卡色差   // v50: 客户下单员多门店（门店切换器 + 门店多选授权 + 按当前门店取历史价）
 const SHELL = ['/', '/index.html', '/css/style.css', '/css/login.css', '/css/feedback.css', '/css/print_template.css',
   '/js/app.js', '/js/receipt_preview.js', '/js/print_template.js',
   '/js/qrcode-mini.js', '/js/apk_download.js', '/js/feedback.js', '/privacy.html', '/img/logo_192.png'];

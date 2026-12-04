@@ -176,7 +176,10 @@ jobs:
         env:
           HAS_KS: ${{ steps.ks.outputs.has_ks }}
         with:
-          name: v${{ steps.art.outputs.vn }}（versionCode ${{ steps.art.outputs.vc }}）
+          # 🔴 标题用 tag 名，不用 build.gradle 里的 vn —— 两者并不总是同步：
+          #    仓库里的 Android 源码可能落后于线上（如 tag v6.2.6 但源码快照仍是 6.0.8），
+          #    用 vn 会产出「v6.0.8-demo」当标题，与实际发布版本对不上。
+          name: ${{ github.ref_name }}${{ env.HAS_KS == 'true' && '（正式签名包）' || '（演示包）' }}
           body_path: ${{ steps.notes.outputs.found == 'true' && 'release-body.md' || '' }}
           body: |
             自动构建产物：versionName `${{ steps.art.outputs.vn }}` / versionCode `${{ steps.art.outputs.vc }}`

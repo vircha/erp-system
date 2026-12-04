@@ -474,4 +474,126 @@ function parseXlsx(buffer) {
   });
 }
 
-module.exports = { buildXlsx, buildTemplate, buildOrderTemplate, parseXlsx, zip, unzip };
+
+// ==================== 多工作表 + 原生图表（2026-11-16） ====================
+// 背景：原来 buildXlsx 只能出单表，报表导出需要「出货数量 / 利润分析 / 利润图表」三张表，
+//      且第三张要带 Excel 原生柱状图（不是图片，用户可改数据即时重算）。
+// OOXML 里图表涉及的部件一个都不能少，缺一处 Excel 就报「文件已损坏」：
+//   ① [Content_Types].xml 声明 drawing / chart 的 Override
+//   ② xl/worksheets/_rels/sheetN.xml.rels → drawing
+//   ③ xl/drawings/drawing1.xml + xl/drawings/_rels/drawing1.xml.rels → chart
+//   ④ xl/charts/chart1.xml
+//   ⑤ 工作表 XML 末尾 <drawing r:id="rId1"/>
+
+/** 工作表 XML：可在末尾挂 drawing */
+function sheetXmlV2(rows, opt, withDrawing) {
+  let xml = sheetXml(rows, opt);
+  if (!withDrawing) return xml;
+  xml = xml.replace(
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    + ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">');
+  return xml.replace('</worksheet>', '<drawing r:id="rId1"/></worksheet>');
+}
+
+/** 柱状图部件 */
+function chartXml(c) {
+  const title = xmlEscape(c.title || '图表');
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:roundedCorners val="0"/><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1200" b="1"/></a:pPr><a:r><a:rPr lang="zh-CN" sz="1200" b="1"/><a:t>${title}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/><c:plotArea><c:layout/><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:f>${xmlEscape(c.nameRef || '')}</c:f></c:strRef></c:tx><c:spPr><a:solidFill><a:srgbClr val="185FA5"/></a:solidFill></c:spPr><c:cat><c:strRef><c:f>${xmlEscape(c.catRef)}</c:f></c:strRef></c:cat><c:val><c:numRef><c:f>${xmlEscape(c.valRef)}</c:f></c:numRef></c:val></c:ser><c:gapWidth val="60"/><c:axId val="111111111"/><c:axId val="222222222"/></c:barChart><c:catAx><c:axId val="111111111"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="900"/></a:pPr><a:endParaRPr lang="zh-CN"/></a:p></c:txPr><c:crossAx val="222222222"/></c:catAx><c:valAx><c:axId val="222222222"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:majorGridlines/><c:numFmt formatCode="0.00" sourceLinked="0"/><c:crossAx val="111111111"/></c:valAx></c:plotArea><c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend><c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart></c:chartSpace>`;
+}
+
+/** 绘图部件：把图表锚定到指定单元格区域 */
+function drawingXml(a) {
+  a = a || {};
+  const fromCol = a.fromCol == null ? 3 : a.fromCol;
+  const fromRow = a.fromRow == null ? 1 : a.fromRow;
+  const toCol = a.toCol == null ? 14 : a.toCol;
+  const toRow = a.toRow == null ? 26 : a.toRow;
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor><xdr:from><xdr:col>${fromCol}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${fromRow}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>${toCol}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${toRow}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>`;
+}
+
+/**
+ * 多工作表工作簿
+ * @param {Array} sheets [{ name, rows, widths?, styleAt?, chart? }]
+ *        chart = { title, nameRef, catRef, valRef, fromCol, fromRow, toCol, toRow }
+ * @return {Buffer}
+ */
+function buildWorkbook(sheets, opt) {
+  opt = opt || {};
+  const list = sheets || [];
+  if (!list.length) throw new Error('buildWorkbook: 至少一个工作表');
+  const hasStyles = list.some(s => !!s.widths);
+  const chartAt = list.findIndex(s => !!s.chart);
+  const n = list.length;
+
+  // 🔴 workbook 自身的 Override 必须有，否则 Excel/openpyxl 直接判「文件已损坏」
+  let overrides = '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>';
+  for (let i = 0; i < n; i++) {
+    overrides += `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`;
+  }
+  if (hasStyles) overrides += '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>';
+  if (chartAt >= 0) {
+    overrides += '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+      + '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>';
+  }
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${overrides}</Types>`;
+
+  const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
+
+  let sheetTags = '';
+  for (let i = 0; i < n; i++) {
+    sheetTags += `<sheet name="${xmlEscape(list[i].name || ('Sheet' + (i + 1)))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`;
+  }
+  const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheetTags}</sheets><calcPr fullCalcOnLoad="1"/></workbook>`;
+
+  let wbRels = '';
+  for (let i = 0; i < n; i++) {
+    wbRels += `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`;
+  }
+  if (hasStyles) {
+    // 样式 id 用 rId(n+1)，必须与下面的 Target 对应
+    wbRels += `<Relationship Id="rId${n + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`;
+  }
+  const wbRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${wbRels}</Relationships>`;
+
+  const files = [
+    { name: '[Content_Types].xml', data: Buffer.from(contentTypes, 'utf8') },
+    { name: '_rels/.rels', data: Buffer.from(rels, 'utf8') },
+    { name: 'xl/workbook.xml', data: Buffer.from(workbook, 'utf8') },
+    { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(wbRelsXml, 'utf8') },
+  ];
+  for (let i = 0; i < n; i++) {
+    const sh = list[i];
+    const withDrawing = (i === chartAt);
+    files.push({
+      name: `xl/worksheets/sheet${i + 1}.xml`,
+      data: Buffer.from(sheetXmlV2(sh.rows || [], { widths: sh.widths, styleAt: sh.styleAt }, withDrawing), 'utf8'),
+    });
+    if (withDrawing) {
+      files.push({
+        name: `xl/worksheets/_rels/sheet${i + 1}.xml.rels`,
+        data: Buffer.from(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>`, 'utf8'),
+      });
+    }
+  }
+  if (hasStyles) files.push({ name: 'xl/styles.xml', data: Buffer.from(stylesXml(), 'utf8') });
+  if (chartAt >= 0) {
+    files.push({ name: 'xl/drawings/drawing1.xml', data: Buffer.from(drawingXml(list[chartAt].chart), 'utf8') });
+    files.push({
+      name: 'xl/drawings/_rels/drawing1.xml.rels',
+      data: Buffer.from(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>`, 'utf8'),
+    });
+    files.push({ name: 'xl/charts/chart1.xml', data: Buffer.from(chartXml(list[chartAt].chart), 'utf8') });
+  }
+  return zip(files);
+}
+
+module.exports = { buildXlsx, buildWorkbook, buildTemplate, buildOrderTemplate, parseXlsx, zip, unzip };

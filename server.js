@@ -742,6 +742,26 @@ function resolveReturnPrice(bookId, customerId, productId, prodPrice, snaps) {
       }
     }
   }
+  // ③ 最后兜底：该门店该商品的**最近一条出货明细**（2026-11-16 加）
+  //    实测存在「有出货、但 customer_prices 无记录」的老数据（8 组 / 3.7%）：
+  //    例如 光明噜渴950ml 出货 折前15.5×0.97=15.04，价目表没这行 →
+  //    退货会按原价 15.5 退，**多退 0.46**。补这一层才算真正「按出货数据计算」。
+  if (customerId && productId) {
+    const last = db.prepare(`SELECT oi.price, oi.orig_price, oi.discount
+        FROM order_items oi JOIN orders o ON o.id=oi.order_id
+        WHERE o.book_id=? AND o.customer_id=? AND oi.product_id=? AND o.status<>'returned'
+        ORDER BY oi.id DESC LIMIT 1`).get(bookId, customerId, productId);
+    if (last) {
+      const lp = Number(last.price);
+      const lop = Number(last.orig_price);
+      const ldRaw = Number(last.discount);
+      const ld = (isFinite(ldRaw) && ldRaw > 0) ? Math.min(1, Math.max(0.1, ldRaw)) : 1;
+      const base2 = (isFinite(lop) && lop > 0) ? lop : (isFinite(lp) ? lp : 0);
+      const selfOk = (isFinite(lop) && lop > 0 && isFinite(lp)) && Math.abs(lop * ld - lp) < 0.02;
+      return { orig_price: base2, discount: selfOk ? ld : 1,
+               price: isFinite(lp) ? lp : 0, cap_price: isFinite(lp) ? lp : 0, source: 'order' };
+    }
+  }
   const pp = Number(prodPrice) || 0;
   return { orig_price: pp, discount: 1, price: pp, cap_price: pp, source: 'base' };
 }
@@ -896,6 +916,74 @@ function setSetting(bookId, key, value) {
 //    直接 book.id 会抛 "Cannot read properties of undefined" 让整个请求 500。
 //    这里统一兜成空串，宁可店名空也不能让接口炸。
 function effShopName(book) { return book && book.id ? getSetting(book.id, 'shop_name', book.name || '') : ''; }
+
+// ---------- 仓库 / 经手人 主数据辅助（2026-11-16 新增）----------
+// 管家婆式：主数据可维护，单据存**名字快照**；被引用过的主数据只停用不删除。
+function listWarehouses(bookId) {
+  return db.prepare('SELECT * FROM warehouses WHERE book_id=? ORDER BY active DESC, is_default DESC, sort ASC, id ASC').all(bookId);
+}
+function listHandlers(bookId) {
+  return db.prepare('SELECT * FROM handlers WHERE book_id=? ORDER BY active DESC, is_default DESC, sort ASC, id ASC').all(bookId);
+}
+function ensureWarehouseSeed(bookId) {
+  try {
+    const n = db.prepare('SELECT COUNT(*) c FROM warehouses WHERE book_id=?').get(bookId).c;
+    if (n) return;
+    const nm = getSetting(bookId, 'receipt_warehouse', '') || '天河仓';
+    db.prepare('INSERT INTO warehouses(book_id,name,is_default,sort) VALUES(?,?,1,1)').run(bookId, nm);
+  } catch (e) { console.error('seed warehouse:', e.message); }
+}
+function ensureHandlerSeed(bookId) {
+  try {
+    const n = db.prepare('SELECT COUNT(*) c FROM handlers WHERE book_id=?').get(bookId).c;
+    if (n) return;
+    const nm = getSetting(bookId, 'receipt_handler', '') || '';
+    if (!nm) return;   // 没配过就留空，让用户自己建，不瞎造数据
+    db.prepare('INSERT INTO handlers(book_id,name,is_default,sort) VALUES(?,?,1,1)').run(bookId, nm);
+  } catch (e) { console.error('seed handler:', e.message); }
+}
+function promoteDefaultWarehouse(bookId) {
+  try {
+    const has = db.prepare('SELECT COUNT(*) c FROM warehouses WHERE book_id=? AND is_default=1 AND active=1').get(bookId).c;
+    if (has) return;
+    const first = db.prepare('SELECT id FROM warehouses WHERE book_id=? AND active=1 ORDER BY sort ASC, id ASC').get(bookId);
+    if (first) db.prepare('UPDATE warehouses SET is_default=1 WHERE id=?').run(first.id);
+  } catch (e) {}
+}
+function promoteDefaultHandler(bookId) {
+  try {
+    const has = db.prepare('SELECT COUNT(*) c FROM handlers WHERE book_id=? AND is_default=1 AND active=1').get(bookId).c;
+    if (has) return;
+    const first = db.prepare('SELECT id FROM handlers WHERE book_id=? AND active=1 ORDER BY sort ASC, id ASC').get(bookId);
+    if (first) db.prepare('UPDATE handlers SET is_default=1 WHERE id=?').run(first.id);
+  } catch (e) {}
+}
+/** 解析建单请求里的仓库：给了 id 且属于本套账就用它，否则回落默认仓库 */
+function resolveWarehouse(bookId, id) {
+  try {
+    const n = Number(id);
+    if (n > 0) {
+      const r = db.prepare('SELECT * FROM warehouses WHERE id=? AND book_id=?').get(n, bookId);
+      if (r) return r;
+    }
+    ensureWarehouseSeed(bookId);
+    return db.prepare('SELECT * FROM warehouses WHERE book_id=? AND active=1 ORDER BY is_default DESC, sort ASC, id ASC').get(bookId) || null;
+  } catch (e) { return null; }
+}
+/** 解析建单请求里的经手人：同上 */
+function resolveHandler(bookId, id) {
+  try {
+    const n = Number(id);
+    if (n > 0) {
+      const r = db.prepare('SELECT * FROM handlers WHERE id=? AND book_id=?').get(n, bookId);
+      if (r) return r;
+    }
+    ensureHandlerSeed(bookId);
+    return db.prepare('SELECT * FROM handlers WHERE book_id=? AND active=1 ORDER BY is_default DESC, sort ASC, id ASC').get(bookId) || null;
+  } catch (e) { return null; }
+}
+
+
 // 邀请码（分享用；不是口令，可随时重置，明文存 settings.invite_code）
 function genInviteCode() {
   const cs = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = '';
@@ -984,9 +1072,23 @@ function importProducts(rows, bookId) {
 
 // ---- 登录 IP 级速率限制（防分布式绕过单账号验证码门槛） ----
 function clientIp(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (xff) return String(xff).split(',')[0].trim();
-  return req.socket.remoteAddress || 'unknown';
+  // 🔴 2026-11-23 修复限流绕过：原实现无条件取 X-Forwarded-For 第一段，
+  //    而该头客户端可伪造（nginx 用 $proxy_add_x_forwarded_for 追加在末尾），
+  //    攻击者每次换一个假 XFF 就能让 IP 限流形同虚设。
+  //    正解：只有连接来自本机反代时才信任 X-Real-IP / XFF，且 XFF 取最后一段；
+  //    非本机直连（如 3443）一律用 socket 地址，头里的值不予采信。
+  const sock = req.socket.remoteAddress || '';
+  const isLocal = sock === '127.0.0.1' || sock === '::1' || sock === '::ffff:127.0.0.1';
+  if (isLocal) {
+    const real = req.headers['x-real-ip'];
+    if (real) return String(real).trim();
+    const xff = req.headers['x-forwarded-for'];
+    if (xff) {
+      const parts = String(xff).split(',').map(s => s.trim()).filter(Boolean);
+      if (parts.length) return parts[parts.length - 1];
+    }
+  }
+  return sock || 'unknown';
 }
 const _ipFails = new Map();
 const IP_FAIL_LIMIT = Number(process.env.ERP_IP_FAIL_LIMIT || 30);
@@ -1132,8 +1234,17 @@ function smsHash(code) {
 }
 
 function clientIpOf(req) {
-  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return xf || (req.socket && req.socket.remoteAddress) || '';
+  // 与 clientIp 同口径：只信本机反代写入的值，且 XFF 取最后一段，防伪造绕过
+  const sock = (req.socket && req.socket.remoteAddress) || '';
+  const isLocal = sock === '127.0.0.1' || sock === '::1' || sock === '::ffff:127.0.0.1';
+  if (isLocal) {
+    const real = req.headers['x-real-ip'];
+    if (real) return String(real).trim();
+    const xf = String(req.headers['x-forwarded-for'] || '')
+      .split(',').map(s => s.trim()).filter(Boolean);
+    if (xf.length) return xf[xf.length - 1];
+  }
+  return sock;
 }
 
 /**
@@ -2915,6 +3026,15 @@ async function handleApi(req, res, u) {
       // 🔴 client_order_id 一并落库（离线同步的幂等凭据）；普通单传空串 → 存 NULL，不进唯一索引。
       const oi = db.prepare("INSERT INTO orders(book_id,order_no,customer_id,customer_name,total,payable,discount,order_date,status,remark,placed_by,placed_by_role,placed_by_name,client_order_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(bookId, order_no, cust.id, cust.name, totalSigned, payableSigned, discount, b.order_date || null, isReturn ? 'returned' : (b.status || 'paid'), b.remark || (isReturn ? '销售退货' : ''), _acc ? _acc.id : null, _acc ? (_acc.role || '') : '', _acc ? (_acc.display_name || _acc.username || '') : '', _cid ? _cid : null);
       orderId = oi.lastInsertRowid;
+      // ---- 仓库 / 经手人 快照（2026-11-16）----
+      // 故意不塞进上面那条 INSERT：万一这块出问题也只是没记上仓库，
+      // 绝不影响建单本身（开单是核心链路，不能因为主数据挂掉）。
+      try {
+        const _wh = resolveWarehouse(bookId, b.warehouse_id);
+        const _hd = resolveHandler(bookId, b.handler_id);
+        db.prepare('UPDATE orders SET warehouse_id=?, warehouse_name=?, handler_id=?, handler_name=? WHERE id=?')
+          .run(_wh ? _wh.id : null, _wh ? _wh.name : null, _hd ? _hd.id : null, _hd ? _hd.name : null, orderId);
+      } catch (e) { console.error('order wh/hd:', e.message); }
       for (const L of lines) {
         const sq = L.qty * sign;                                  // 落库数量：退货为负
         const ssub = +(L.subtotal * sign).toFixed(2);             // 落库小计：退货为负
@@ -3313,6 +3433,11 @@ async function handleApi(req, res, u) {
       //    否则退货毛利没有归属 → 「减退货」算不到人头上。
       const ri = db.prepare("INSERT INTO orders(book_id,order_no,customer_id,customer_name,total,payable,discount,order_date,status,remark,return_of,placed_by,placed_by_role,placed_by_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(bookId, rno, o.customer_id, o.customer_name, -o.total, -pay, o.discount != null ? o.discount : 1, ymd, 'returned', '销售退货 ' + o.order_no, o.id, o.placed_by != null ? o.placed_by : ctx.account.id, o.placed_by_role || '', o.placed_by_name || '');
       const rid = ri.lastInsertRowid;
+      // 退货单沿用**原单**的仓库/经手人（管家婆同款：退货回哪个仓、算谁的）
+      try {
+        db.prepare('UPDATE orders SET warehouse_id=?, warehouse_name=?, handler_id=?, handler_name=? WHERE id=?')
+          .run(o.warehouse_id || null, o.warehouse_name || null, o.handler_id || null, o.handler_name || null, rid);
+      } catch (e) {}
       for (const it of items) {
         // 🔴🔴 2026-10-30 修：这里原来只插 11 列，**漏掉 discount / orig_price** →
         //   整张退货单的历史单品折扣彻底丢库（经理报「退货折扣没按历史」的直接实锤）。
@@ -3392,6 +3517,11 @@ async function handleApi(req, res, u) {
       // 🔴 同上：部分退货也要把毛利红冲归到原单经手人
       const ri = db.prepare("INSERT INTO orders(book_id,order_no,customer_id,customer_name,total,payable,discount,order_date,status,remark,return_of,placed_by,placed_by_role,placed_by_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(bookId, rno, o.customer_id, o.customer_name, -total, -payable, discount, ymd, 'returned', '销售退货 ' + o.order_no, o.id, o.placed_by != null ? o.placed_by : ctx.account.id, o.placed_by_role || '', o.placed_by_name || '');
       const rid = ri.lastInsertRowid;
+      // 退货单沿用**原单**的仓库/经手人（管家婆同款：退货回哪个仓、算谁的）
+      try {
+        db.prepare('UPDATE orders SET warehouse_id=?, warehouse_name=?, handler_id=?, handler_name=? WHERE id=?')
+          .run(o.warehouse_id || null, o.warehouse_name || null, o.handler_id || null, o.handler_name || null, rid);
+      } catch (e) {}
       for (const L of lines) {
         // 🔴 折扣/折前价统一取 resolveReturnPrice 的结果（快照优先 → 门店历史价 → 商品价）
         db.prepare("INSERT INTO order_items(book_id,order_id,product_id,product_name,spec,barcode,unit,qty,price,cost,subtotal,discount,orig_price) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)").run(bookId, rid, L.orig.product_id, L.orig.product_name, L.orig.spec, L.orig.barcode || '', L.orig.unit, -L.qty, L.price, L.orig.cost || 0, -L.subtotal, L.rp.discount, L.rp.orig_price);
@@ -4232,41 +4362,302 @@ async function handleApi(req, res, u) {
     if (!need('analysis.view')) return;
     const dExpr = "date(COALESCE(o.order_date, o.created_at))";
     const date = u.searchParams.get('date') || (new Date().getFullYear() + '-' + String(new Date().getMonth() + 1).padStart(2, '0') + '-' + String(new Date().getDate()).padStart(2, '0'));
-    // 🔴🔴 同上：GROUP BY 只按 customer_id + product_id
+
+    // ① 明细：门店 × 品项 的数量（只算数量，价格另走品项维度）
     const lines = db.prepare(`
       SELECT o.customer_id as cid, o.customer_name as cname, oi.product_id as pid,
              SUM(oi.qty) as qty
       FROM orders o JOIN order_items oi ON oi.order_id=o.id
       WHERE o.book_id=? AND ${dExpr}=?
       GROUP BY o.customer_id, oi.product_id`).all(bookId, date);
-    {
-      const wh2 = ' AND ' + dExpr + '=?';
-      const sn = latestItemSnapshots(bookId, lines.map(l => l.pid), wh2, [date]);
-      for (const l of lines) {
-        const s = sn.get(l.pid) || {};
-        l.pname = s.product_name || '';
-        l.unit = s.unit || '';
-        l.cost = Number(s.cost) || 0;
-      }
-    }
+
+    // ② 品项维度：数量 / 出货成本 / 出货价(销售额) / 利润小计
+    //    🔴 成本与单价一律取 order_items 的历史快照 oi.cost / oi.price，
+    //       不能 JOIN products 取现价——商品改价会让历史报表变样。
+    //       退货单明细 qty 为负，SUM 自然红冲，无需额外判断。
+    const prodAgg = db.prepare(`
+      SELECT oi.product_id as pid,
+             SUM(oi.qty) as qty,
+             SUM(oi.qty * COALESCE(oi.cost,0)) as cost_amt,
+             SUM(oi.subtotal) as sales,
+             SUM((oi.price - COALESCE(oi.cost,0)) * oi.qty) as profit
+      FROM orders o JOIN order_items oi ON oi.order_id=o.id
+      WHERE o.book_id=? AND ${dExpr}=?
+      GROUP BY oi.product_id`).all(bookId, date);
+
+    const snapP = latestItemSnapshots(bookId, prodAgg.map(r => r.pid), ' AND ' + dExpr + '=?', [date]);
+    const prodRows = prodAgg.map(r => {
+      const s = snapP.get(r.pid) || {};
+      const qty = +(Number(r.qty) || 0);
+      const sales = +(Number(r.sales) || 0);
+      const profit = +(Number(r.profit) || 0);
+      const costAmt = +(Number(r.cost_amt) || 0);
+      return {
+        pid: r.pid,
+        name: s.product_name || ('#' + r.pid),
+        unit: s.unit || '',
+        qty: Math.round(qty * 100) / 100,
+        costAmt: Math.round(costAmt * 100) / 100,
+        sales: Math.round(sales * 100) / 100,
+        profit: Math.round(profit * 100) / 100,
+        margin: sales ? Math.round((profit / sales) * 10000) / 10000 : 0
+      };
+    }).sort((a, b) => b.profit - a.profit);
+
+    // ③ 门店 × 品项 矩阵用的品项顺序：按数量降序，最多 40 列（再多表就不可读了）
     const custMap = new Map(), prodMap = new Map();
     for (const l of lines) {
       if (l.cid != null && !custMap.has(l.cid)) custMap.set(l.cid, { id: l.cid, name: l.cname });
-      if (l.pid != null && !prodMap.has(l.pid)) prodMap.set(l.pid, { id: l.pid, name: l.pname, unit: l.unit, cost: l.cost || 0 });
+      if (l.pid != null && !prodMap.has(l.pid)) {
+        const pr = prodRows.find(x => x.pid === l.pid) || {};
+        prodMap.set(l.pid, { id: l.pid, name: pr.name || ('#' + l.pid), unit: pr.unit || '' });
+      }
     }
-    const stores = [...custMap.values()], products = [...prodMap.values()];
-    const rows = [];
-    rows.push(['门店'].concat(products.map(p2 => p2.name + (p2.unit ? '（' + p2.unit + '）' : '')), ['合计']));
-    rows.push(['成本价'].concat(products.map(p2 => Number(p2.cost) || 0), ['']));
-    for (const s of stores) {
-      const r = [s.name]; let tot = 0;
-      for (const p2 of products) { const ln = lines.find(l => l.cid === s.id && l.pid === p2.id); const q = ln ? (ln.qty || 0) : 0; r.push(q); tot += q; }
+    const stores = [...custMap.values()];
+    const products = [...prodMap.values()]
+      .filter(x => prodRows.some(r => r.pid === x.id))
+      .sort((a, b) => {
+        const qa = (prodRows.find(r => r.pid === a.id) || {}).qty || 0;
+        const qb = (prodRows.find(r => r.pid === b.id) || {}).qty || 0;
+        return qb - qa;
+      })
+      // 🔴 2026-11-27 转置后品项做行，纵向滚动可看全，不再限 40 个
+      ;
+
+    // ---------- 表1：出货汇总（2026-11-27 转置：品项为行、门店为列） ----------
+    //   经理要求：产品太多横向拉不完 → 转置后产品做行、门店做列，往下滚动即可看全
+    const qtyRows = [];
+    qtyRows.push(['产品'].concat(stores.map(s => s.name), ['合计']));
+    for (const p2 of products) {
+      const r = [p2.name + (p2.unit ? '（' + p2.unit + '）' : '')];
+      let tot = 0;
+      for (const s of stores) {
+        const ln = lines.find(l => l.cid === s.id && l.pid === p2.id);
+        const q = ln ? (ln.qty || 0) : 0;
+        r.push(q); tot += q;
+      }
       r.push(Math.round(tot * 100) / 100);
-      rows.push(r);
+      qtyRows.push(r);
     }
-    const buf = xlsxUtil.buildXlsx(rows, '当天出货汇总');
-    res.writeHead(200, { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'Content-Disposition': 'attachment; filename="shipments_' + date + '.xlsx"' });
+    // 末行：各门店列纵向合计
+    const storeTotalIdx = products.length + 1;          // 0-based 行号
+    {
+      const tail = ['合计'];
+      let grand = 0;
+      for (const s of stores) {
+        let s2 = 0;
+        for (const l of lines) if (l.cid === s.id) s2 += (l.qty || 0);
+        s2 = Math.round(s2 * 100) / 100;
+        tail.push(s2); grand += s2;
+      }
+      tail.push(Math.round(grand * 100) / 100);
+      qtyRows.push(tail);
+    }
+
+    // ---------- 利润分析区块（2026-11-27：内嵌在出货汇总同一张表下方，不再单独开子表） ----------
+    //   含成本：出货成本取 order_items 历史快照 oi.cost（退货 qty 为负自然红冲）
+    const paBlankIdx = qtyRows.length;                  // 空行分隔
+    qtyRows.push([]);
+    const paTitleIdx = qtyRows.length;                  // 区块标题
+    qtyRows.push(['利润分析（含成本）']);
+    const paHeaderIdx = qtyRows.length;                 // 区块表头
+    qtyRows.push(['品项', '单位', '出货数量', '出货成本', '出货价(销售额)', '利润小计', '毛利率']);
+    const paDataStart = qtyRows.length;                 // 第一条数据（0-based）
+    for (const r of prodRows) {
+      qtyRows.push([r.name, r.unit, r.qty, r.costAmt, r.sales, r.profit, r.margin]);
+    }
+    const paDataEnd = qtyRows.length - 1;               // 最后一条数据（0-based）
+    const paTotalIdx = qtyRows.length;                  // 总计行（0-based）
+    if (prodRows.length === 0) {
+      // 🔴 空数据时不能写 SUM 区间反了的公式 —— Excel 打开会报错/算错
+      qtyRows.push(['总计', '', 0, 0, 0, 0, 0]);
+    } else {
+      const fF = paDataStart + 1, fL = paDataEnd + 1;   // 转成 1-based 行号
+      qtyRows.push([
+        '总计', '',
+        { f: 'SUM(C' + fF + ':C' + fL + ')', v: prodRows.reduce((s, r) => s + r.qty, 0) },
+        { f: 'SUM(D' + fF + ':D' + fL + ')', v: prodRows.reduce((s, r) => s + r.costAmt, 0) },
+        { f: 'SUM(E' + fF + ':E' + fL + ')', v: prodRows.reduce((s, r) => s + r.sales, 0) },
+        { f: 'SUM(F' + fF + ':F' + fL + ')', v: prodRows.reduce((s, r) => s + r.profit, 0) },
+        { f: 'IF(E' + (fL + 1) + '=0,0,F' + (fL + 1) + '/E' + (fL + 1) + ')' }
+      ]);
+    }
+
+    // ---------- 表3：利润图表（数据块 + 原生柱状图） ----------
+    //   图表只放前 20 个品项，太多柱子看不清
+    const chartTop = prodRows.slice(0, 20);
+    const cRows = [];
+    cRows.push(['品项', '利润小计']);
+    for (const r of chartTop) cRows.push([r.name, r.profit]);
+    const n = chartTop.length + 1;                      // 含表头的最后一行
+    const chartCfg = chartTop.length > 0 ? {
+      title: '各品项利润小计（' + date + '）',
+      nameRef: "'利润图表'!$B$1",
+      catRef: "'利润图表'!$A$2:$A$" + n,
+      valRef: "'利润图表'!$B$2:$B$" + n,
+      fromCol: 3, fromRow: 1, toCol: 15, toRow: 26
+    } : null;
+
+    const qtyWidths = [26].concat(stores.map(() => 14), [10]);
+    const buf = xlsxUtil.buildWorkbook([
+      {
+        // 单张表：上半部分转置矩阵（品项×门店），下半部分内嵌利润分析（含成本）
+        name: '出货汇总', rows: qtyRows, widths: qtyWidths,
+        styleAt: (r, c) => {
+          if (r === 0) return 2;                                        // 矩阵表头
+          if (r === storeTotalIdx) return 5;                            // 门店合计行
+          if (r === paBlankIdx) return 0;                               // 空行
+          if (r === paTitleIdx) return c === 0 ? 5 : 0;                 // 区块标题
+          if (r === paHeaderIdx) return 2;                              // 利润分析表头
+          if (r === paTotalIdx) return 5;                               // 总计行
+          if (r > paHeaderIdx && r < paTotalIdx) return c === 0 ? 1 : 4; // 品项数据行
+          return 4;
+        }
+      },
+      {
+        name: '利润图表', rows: cRows, widths: [24, 14],
+        styleAt: (r) => r === 0 ? 2 : 4,
+        chart: chartCfg || undefined
+      }
+    ]);
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': 'attachment; filename="shipments_' + date + '.xlsx"'
+    });
     return res.end(buf);
+  }
+
+  // ================= 仓库 / 经手人 主数据（2026-11-16 新增，管家婆式）=================
+  // 设计要点：
+  //  · 主数据 + 单据快照：订单上存 warehouse_name / handler_name 的**名字快照**，
+  //    以后仓库改名或停用，历史单据仍显示当时的名字（与管家婆一致）。
+  //  · 删除保护：若已被单据引用 → 只「停用」(active=0)，不物理删除，避免历史单指向空。
+  //  · 每套账至少保留一个默认仓库/经手人；停用/删除默认项时自动把剩下的第一个提为默认。
+  if (p === '/api/warehouses' && method === 'GET') {
+    if (isCustomer(ctx)) return sendJSON(res, 403, { error: '客户账号不能查看仓库' });
+    ensureWarehouseSeed(bookId);
+    return sendJSON(res, 200, listWarehouses(bookId));
+  }
+  if (p === '/api/warehouses' && method === 'POST') {
+    if (!canCtx(ctx, 'settings.edit')) return sendJSON(res, 403, { error: '只有老板/经理可以维护仓库' });
+    const b = await getBody(req).catch(() => ({}));
+    const name = String(b.name || '').trim();
+    if (!name) return sendJSON(res, 400, { error: '仓库名称必填' });
+    const dup = db.prepare('SELECT id FROM warehouses WHERE book_id=? AND name=?').get(bookId, name);
+    if (dup) return sendJSON(res, 400, { error: '仓库已存在：' + name });
+    const n = db.prepare('SELECT COUNT(*) c FROM warehouses WHERE book_id=?').get(bookId).c;
+    const info = db.prepare('INSERT INTO warehouses(book_id,name,is_default,sort,remark) VALUES(?,?,?,?,?)')
+      .run(bookId, name, n ? 0 : 1, n + 1, String(b.remark || ''));
+    return sendJSON(res, 200, { id: Number(info.lastInsertRowid) });
+  }
+  m = p.match(/^\/api\/warehouses\/(\d+)$/);
+  if (m && method === 'PUT') {
+    if (!canCtx(ctx, 'settings.edit')) return sendJSON(res, 403, { error: '只有老板/经理可以维护仓库' });
+    const id = Number(m[1]);
+    const row = db.prepare('SELECT * FROM warehouses WHERE id=? AND book_id=?').get(id, bookId);
+    if (!row) return sendJSON(res, 404, { error: '仓库不存在' });
+    const b = await getBody(req).catch(() => ({}));
+    if (b.name != null) {
+      const name = String(b.name).trim();
+      if (!name) return sendJSON(res, 400, { error: '仓库名称不能为空' });
+      const dup = db.prepare('SELECT id FROM warehouses WHERE book_id=? AND name=? AND id<>?').get(bookId, name, id);
+      if (dup) return sendJSON(res, 400, { error: '仓库已存在：' + name });
+      db.prepare('UPDATE warehouses SET name=? WHERE id=?').run(name, id);
+    }
+    if (b.is_default) {
+      db.prepare('UPDATE warehouses SET is_default=0 WHERE book_id=?').run(bookId);
+      db.prepare('UPDATE warehouses SET is_default=1, active=1 WHERE id=?').run(id);
+    }
+    if (b.active != null) {
+      const act = b.active ? 1 : 0;
+      if (!act) {
+        const cnt = db.prepare('SELECT COUNT(*) c FROM warehouses WHERE book_id=? AND active=1').get(bookId).c;
+        if (cnt <= 1) return sendJSON(res, 400, { error: '至少要保留一个启用中的仓库' });
+      }
+      db.prepare('UPDATE warehouses SET active=? WHERE id=?').run(act, id);
+      if (!act) promoteDefaultWarehouse(bookId);
+    }
+    if (b.remark != null) db.prepare('UPDATE warehouses SET remark=? WHERE id=?').run(String(b.remark), id);
+    return sendJSON(res, 200, { ok: true });
+  }
+  if (m && method === 'DELETE') {
+    if (!canCtx(ctx, 'settings.edit')) return sendJSON(res, 403, { error: '只有老板/经理可以维护仓库' });
+    const id = Number(m[1]);
+    const row = db.prepare('SELECT * FROM warehouses WHERE id=? AND book_id=?').get(id, bookId);
+    if (!row) return sendJSON(res, 404, { error: '仓库不存在' });
+    const used = db.prepare('SELECT COUNT(*) c FROM orders WHERE book_id=? AND warehouse_id=?').get(bookId, id).c;
+    if (used > 0) {
+      // 管家婆同款：被单据引用就只停用，不删
+      db.prepare('UPDATE warehouses SET active=0, is_default=0 WHERE id=?').run(id);
+      promoteDefaultWarehouse(bookId);
+      return sendJSON(res, 200, { ok: true, deactivated: true, used });
+    }
+    db.prepare('DELETE FROM warehouses WHERE id=? AND book_id=?').run(id, bookId);
+    promoteDefaultWarehouse(bookId);
+    return sendJSON(res, 200, { ok: true });
+  }
+
+  if (p === '/api/handlers' && method === 'GET') {
+    if (isCustomer(ctx)) return sendJSON(res, 403, { error: '客户账号不能查看经手人' });
+    ensureHandlerSeed(bookId);
+    return sendJSON(res, 200, listHandlers(bookId));
+  }
+  if (p === '/api/handlers' && method === 'POST') {
+    if (!canCtx(ctx, 'settings.edit')) return sendJSON(res, 403, { error: '只有老板/经理可以维护经手人' });
+    const b = await getBody(req).catch(() => ({}));
+    const name = String(b.name || '').trim();
+    if (!name) return sendJSON(res, 400, { error: '经手人姓名必填' });
+    const dup = db.prepare('SELECT id FROM handlers WHERE book_id=? AND name=?').get(bookId, name);
+    if (dup) return sendJSON(res, 400, { error: '经手人已存在：' + name });
+    const n = db.prepare('SELECT COUNT(*) c FROM handlers WHERE book_id=?').get(bookId).c;
+    const info = db.prepare('INSERT INTO handlers(book_id,name,is_default,sort,remark) VALUES(?,?,?,?,?)')
+      .run(bookId, name, n ? 0 : 1, n + 1, String(b.remark || ''));
+    return sendJSON(res, 200, { id: Number(info.lastInsertRowid) });
+  }
+  m = p.match(/^\/api\/handlers\/(\d+)$/);
+  if (m && method === 'PUT') {
+    if (!canCtx(ctx, 'settings.edit')) return sendJSON(res, 403, { error: '只有老板/经理可以维护经手人' });
+    const id = Number(m[1]);
+    const row = db.prepare('SELECT * FROM handlers WHERE id=? AND book_id=?').get(id, bookId);
+    if (!row) return sendJSON(res, 404, { error: '经手人不存在' });
+    const b = await getBody(req).catch(() => ({}));
+    if (b.name != null) {
+      const name = String(b.name).trim();
+      if (!name) return sendJSON(res, 400, { error: '姓名不能为空' });
+      const dup = db.prepare('SELECT id FROM handlers WHERE book_id=? AND name=? AND id<>?').get(bookId, name, id);
+      if (dup) return sendJSON(res, 400, { error: '经手人已存在：' + name });
+      db.prepare('UPDATE handlers SET name=? WHERE id=?').run(name, id);
+    }
+    if (b.is_default) {
+      db.prepare('UPDATE handlers SET is_default=0 WHERE book_id=?').run(bookId);
+      db.prepare('UPDATE handlers SET is_default=1, active=1 WHERE id=?').run(id);
+    }
+    if (b.active != null) {
+      const act = b.active ? 1 : 0;
+      if (!act) {
+        const cnt = db.prepare('SELECT COUNT(*) c FROM handlers WHERE book_id=? AND active=1').get(bookId).c;
+        if (cnt <= 1) return sendJSON(res, 400, { error: '至少要保留一个启用中的经手人' });
+      }
+      db.prepare('UPDATE handlers SET active=? WHERE id=?').run(act, id);
+      if (!act) promoteDefaultHandler(bookId);
+    }
+    if (b.remark != null) db.prepare('UPDATE handlers SET remark=? WHERE id=?').run(String(b.remark), id);
+    return sendJSON(res, 200, { ok: true });
+  }
+  if (m && method === 'DELETE') {
+    if (!canCtx(ctx, 'settings.edit')) return sendJSON(res, 403, { error: '只有老板/经理可以维护经手人' });
+    const id = Number(m[1]);
+    const row = db.prepare('SELECT * FROM handlers WHERE id=? AND book_id=?').get(id, bookId);
+    if (!row) return sendJSON(res, 404, { error: '经手人不存在' });
+    const used = db.prepare('SELECT COUNT(*) c FROM orders WHERE book_id=? AND handler_id=?').get(bookId, id).c;
+    if (used > 0) {
+      db.prepare('UPDATE handlers SET active=0, is_default=0 WHERE id=?').run(id);
+      promoteDefaultHandler(bookId);
+      return sendJSON(res, 200, { ok: true, deactivated: true, used });
+    }
+    db.prepare('DELETE FROM handlers WHERE id=? AND book_id=?').run(id, bookId);
+    promoteDefaultHandler(bookId);
+    return sendJSON(res, 200, { ok: true });
   }
 
   // ---------- 价格体系 ----------
@@ -4328,6 +4719,23 @@ async function handleApi(req, res, u) {
       // 历史迁移出来的旧数据 discount 可能是 NULL，按 1 处理（不打折）
       itemDiscounts[r.product_id] = (isFinite(dc) && dc > 0) ? Math.min(1, Math.max(0.1, dc)) : 1;
     }
+    // 补齐「有出货、无价目表」的组合（2026-11-16）：
+    // 口径与价目表一致 —— prices 存**折前价**，item_discounts 存单品折扣。
+    // 否则前端 priceFor/itemDiscFor 会回落到商品基础价 + 不打折，退货金额就偏大。
+    try {
+      const miss = db.prepare(`SELECT oi.product_id pid, oi.price, oi.orig_price, oi.discount
+          FROM order_items oi JOIN orders o ON o.id=oi.order_id
+          WHERE o.book_id=? AND o.customer_id=? AND o.status<>'returned'
+            AND oi.id IN (SELECT MAX(oi2.id) FROM order_items oi2 JOIN orders o2 ON o2.id=oi2.order_id
+                          WHERE o2.book_id=? AND o2.customer_id=? AND o2.status<>'returned'
+                          GROUP BY oi2.product_id)`).all(bookId, cid, bookId, cid);
+      for (const m of miss) {
+        if (prices[m.pid] != null) continue;
+        const lp = Number(m.price), lop = Number(m.orig_price), dm = Number(m.discount);
+        prices[m.pid] = (isFinite(lop) && lop > 0) ? lop : (isFinite(lp) ? lp : 0);
+        itemDiscounts[m.pid] = (isFinite(dm) && dm > 0) ? Math.min(1, Math.max(0.1, dm)) : 1;
+      }
+    } catch (e) { console.error('fill prices from orders:', e.message); }
     const d = db.prepare('SELECT discount, last_order_id, updated_at FROM customer_discounts WHERE book_id=? AND customer_id=?').get(bookId, cid);
     // has_item_discount：该门店是否已有「单品级」折扣历史。
     // 前端据此决定还要不要自动带出整单折扣 —— 两层都带会叠乘（0.97 × 0.97 = 0.9409），
@@ -4844,11 +5252,12 @@ server.listen(PORT, HTTP_BIND, () => console.log(`ERP running: http://${HTTP_BIN
 // 自签证书在浏览器需手动信任一次，但 origin 仍属「安全上下文」，Web Bluetooth/Web Serial 即可用。
 const TLS_KEY = process.env.ERP_TLS_KEY || path.join(__dirname, 'tls', 'key.pem');
 const TLS_CRT = process.env.ERP_TLS_CRT || path.join(__dirname, 'tls', 'cert.pem');
+let httpsServer = null;   // 提升到外层，优雅关闭时一并 stop
 if (fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CRT)) {
   try {
     const https = require('https');
     const tlsPort = process.env.TLS_PORT || 3443;
-    const httpsServer = https.createServer({ key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CRT) }, requestHandler);
+    httpsServer = https.createServer({ key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CRT) }, requestHandler);
     httpsServer.listen(tlsPort, () => console.log(`ERP HTTPS running: https://localhost:${tlsPort}`));
   } catch (e) {
     console.error('HTTPS 启动失败:', e.message);
@@ -4856,4 +5265,47 @@ if (fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CRT)) {
 } else {
   console.log('未找到 TLS 证书（tls/key.pem, tls/cert.pem），仅启动 HTTP；网页蓝牙/USB 打印不可用。');
 }
+// ---- 内存计数定期清理（2026-11-23）----
+// CAPTCHAS / LOGIN_FAILS / _ipFails 原先只在访问时惰性判断，过期项不会主动删除，
+// 长时间运行后 Map 只增不减。这里每 5 分钟扫一次。
+setInterval(() => {
+  try {
+    const now = Date.now();
+    for (const [k, v] of CAPTCHAS) if (!v || v.exp < now) CAPTCHAS.delete(k);
+    for (const [k, v] of LOGIN_FAILS) if (!v || now - v.ts > FAIL_WINDOW) LOGIN_FAILS.delete(k);
+    for (const [k, v] of _ipFails) if (!v || now - v.t > IP_FAIL_WINDOW) _ipFails.delete(k);
+  } catch (e) { console.error('[cleanup]', e.message); }
+}, 5 * 60 * 1000).unref();
+
+// ---- 优雅关闭（2026-11-23）----
+// systemd 停止/重启时先发 SIGTERM。原实现无处理，进程被直接杀掉，
+// 在途请求硬断、事务可能悬挂。这里给 10 秒排空窗口，再关库退出。
+let _shuttingDown = false;
+function gracefulShutdown(sig) {
+  if (_shuttingDown) return;
+  _shuttingDown = true;
+  console.log(`[shutdown] 收到 ${sig}，停止接收新连接，等待在途请求`);
+  const force = setTimeout(() => { console.error('[shutdown] 等待超时，强制退出'); process.exit(1); }, 10000);
+  if (force.unref) force.unref();
+  try { if (httpsServer) httpsServer.close(); } catch (e) {}
+  server.close(() => {
+    try { if (db.isTransaction) db.exec('ROLLBACK'); } catch (e) {}
+    try { db.close(); } catch (e) {}
+    console.log('[shutdown] 已优雅退出');
+    process.exit(0);
+  });
+  // 主动断开空闲 keep-alive 连接，否则 close 要等到超时才返回
+  if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+// 兜底：记录未捕获异常/未处理的 rejection，避免进程静默死掉、线上无日志
+process.on('uncaughtException', (e) => {
+  console.error('[uncaughtException]', (e && e.stack) || e);
+  try { if (db.isTransaction) db.exec('ROLLBACK'); } catch (_) {}
+});
+process.on('unhandledRejection', (e) => {
+  console.error('[unhandledRejection]', (e && e.stack) || e);
+});
+
 module.exports = { server };

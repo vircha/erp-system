@@ -116,6 +116,30 @@ CREATE TABLE IF NOT EXISTS orders (
   FOREIGN KEY(customer_id) REFERENCES customers(id)
 );
 
+
+-- 仓库 / 经手人（2026-11-16，管家婆式主数据）
+-- 单据上另存名字快照，主数据改名/停用不影响历史单据显示。
+CREATE TABLE IF NOT EXISTS warehouses (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  book_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  is_default INTEGER DEFAULT 0,
+  sort INTEGER DEFAULT 0,
+  active INTEGER DEFAULT 1,
+  remark TEXT,
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS handlers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  book_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  is_default INTEGER DEFAULT 0,
+  sort INTEGER DEFAULT 0,
+  active INTEGER DEFAULT 1,
+  remark TEXT,
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
 CREATE TABLE IF NOT EXISTS order_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   book_id INTEGER DEFAULT 1,
@@ -434,6 +458,13 @@ try {
   if (!oc.includes('discount')) db.exec('ALTER TABLE orders ADD COLUMN discount REAL DEFAULT 1');
   if (!oc.includes('order_date')) db.exec('ALTER TABLE orders ADD COLUMN order_date TEXT');
   if (!oc.includes('return_of')) db.exec('ALTER TABLE orders ADD COLUMN return_of INTEGER');
+  // ---- 仓库 / 经手人（2026-11-16）----
+  // 单据存 id + 名字快照：主数据改名后，历史单仍显示当时的经手人/仓库。
+  ensureColumn('orders', 'warehouse_id', 'warehouse_id INTEGER');
+  ensureColumn('orders', 'warehouse_name', 'warehouse_name TEXT');
+  ensureColumn('orders', 'handler_id', 'handler_id INTEGER');
+  ensureColumn('orders', 'handler_name', 'handler_name TEXT');
+
   ensureColumn('products', 'cost', 'cost REAL DEFAULT 0');
   // pack_size = 每箱装量（件数 = EA ÷ pack_size）。0 / NULL = 未维护，
   // 此时件数列留空而不是算成 0，避免「0 件」被误当成真实数字。

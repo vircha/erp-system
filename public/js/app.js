@@ -111,7 +111,13 @@
     // 客户账号读 /api/settings 会被服务端拒绝（里面是小票抬头/仓库等内部设置），
     // 这里静默用默认值，避免登录时弹一堆 403。
     if (ME.role === 'customer') return;
-    try { const s = await API.req('GET', '/api/settings'); TPL = Object.assign(TPL, s); } catch (e) {}
+    try {
+      const s = await API.req('GET', '/api/settings');
+      TPL = Object.assign(TPL, s);
+      // 🔴 登录态恢复 / 免密进入时 SHOP 可能还没赋值，这里补一次，
+      //    否则侧栏、设置页、信任面板底部的店名会一直是空的。
+      if (!SHOP && s && s.shop_name) { SHOP = s.shop_name; localStorage.setItem('erp_shop', SHOP); }
+    } catch (e) {}
   }
 
   // ---------- 打印模板库（模块化引擎，2026-10-15）----------
@@ -170,6 +176,73 @@
   // 🔴 登录本身属于「凭据验证」接口：它们的 401 是密码错，不应触发退出登录。
   const AUTH_PATHS = new Set(['/api/login', '/api/register', '/api/trusted-login', '/api/login/precheck']);
 
+  // 🔴 v94 离线操作队列：断网 / 请求网络层失败时把「写操作」存入本地，恢复网络后在
+  //   「设置 → 离线同步」（navigate('sync')）按板块卡片展示，可单条/按板块/全部上传。
+  //   约束：只收 POST/PUT/PATCH/DELETE；登录/验证码/反馈/设备信任类接口不入队；上限 200 条。
+  //   ⚠️ 回放按入队顺序执行；离线新建的对象服务端会返回真实 id 并建立本会话内映射（刷新页面丢失），
+  //      引用了 temp_ 临时 id 的后续操作回放时若映射已丢失会 404 失败并保留在队列中，由用户处置。
+  const OFFQ = {
+    KEY: 'erp_offline_ops_v1',
+    MAX: 200,
+    EXCLUDE: ['/api/login', '/api/register', '/api/trusted-login', '/api/login/precheck', '/api/captcha', '/api/email', '/api/sms', '/api/feedback', '/api/me', '/api/trusted', '/api/devices', '/api/apk', '/api/update'],
+    MOD: { products: '商品', customers: '客户', suppliers: '供应商', orders: '订单', purchase: '采购', funds: '资金', accounts: '账户', books: '套账', ar: '应收应付', commissions: '提成', returns: '退货', expenses: '费用' },
+    ACT: { POST: '新增', PUT: '修改', PATCH: '修改', DELETE: '删除' },
+    all() { try { return JSON.parse(localStorage.getItem(this.KEY) || '[]'); } catch (e) { return []; } },
+    save(list) { try { localStorage.setItem(this.KEY, JSON.stringify(list)); } catch (e) {} },
+    modOf(path) { const m = String(path).match(/^\/api\/([a-z_]+)/); return m ? (this.MOD[m[1]] || m[1]) : '其他'; },
+    want(method, path) {
+      if (!TOKEN) return false;
+      if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return false;
+      return !this.EXCLUDE.some(p => path === p || path.startsWith(p + '/'));
+    },
+    desc(method, path, body) {
+      const b = body || {};
+      const label = b.name || b.title || b.username || b.display_name || b.customer_name || b.book_name || (Array.isArray(b.ids) ? b.ids.join(',') : '');
+      let s = this.ACT[method] + ' · ' + this.modOf(path);
+      if (label) s += '：' + String(label).slice(0, 24);
+      else { const idm = String(path).match(/\/(\d+|temp_[a-z0-9_]+)\/?$/); if (idm) s += '（编号 ' + idm[1] + '）'; }
+      return s;
+    },
+    enqueue(method, path, body) {
+      if (!this.want(method, path)) return false;
+      const list = this.all();
+      if (list.length >= this.MAX) return false;
+      list.push({ id: 'op_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: Date.now(), method, path, body: body || null, desc: this.desc(method, path, body), tries: 0 });
+      this.save(list);
+      return true;
+    },
+    count() { return this.all().length; },
+    drop(id) { this.save(this.all().filter(x => x.id !== id)); },
+    async replayOne(op) {
+      const sub = (s) => String(s).replace(/temp_[a-z0-9_]+/g, (m) => (this.idmap && this.idmap[m]) || m);
+      let body = op.body;
+      if (body && typeof body === 'object') body = JSON.parse(JSON.stringify(body).replace(/temp_[a-z0-9_]+/g, (m) => (this.idmap && this.idmap[m]) || m));
+      const path = sub(op.path);
+      const resp = await API.req(op.method, path, body);
+      if (op.method === 'POST' && resp && resp.id) {
+        this.idmap = this.idmap || {};
+        const lm = JSON.stringify(op.body || {}).match(/temp_[a-z0-9_]+/);
+        if (lm) this.idmap[lm[0]] = resp.id;
+      }
+      return resp;
+    },
+    async replay(ids, onOne) {
+      const list = this.all();
+      const targets = ids && ids.length ? list.filter(x => ids.includes(x.id)) : list;
+      const okIds = [];
+      for (const op of targets) {
+        try { await this.replayOne(op); okIds.push(op.id); }
+        catch (e) { op.tries = (op.tries || 0) + 1; op.err = String(e.message || e).slice(0, 80); }
+        if (onOne) { try { onOne(op, okIds.includes(op.id)); } catch (e) {} }
+      }
+      this.save(this.all().filter(x => !okIds.includes(x.id)));
+      return { ok: okIds.length, fail: targets.length - okIds.length };
+    }
+  };
+
+  // 🔴 v94 离线详情字段中文映射（同步卡片点击展开时用；未映射字段显示原名）
+  const FIELD_ZH = { name: '名称', price: '单价', cost: '成本', spec: '规格', unit: '单位', barcode: '条码', stock: '库存', min_stock: '预警阈值', category: '分类', phone: '电话', address: '地址', display_name: '姓名', username: '账号', role: '角色', discount: '折扣', note: '备注', remark: '备注', title: '标题', content: '内容', rate: '比例', customer_id: '客户ID', product_id: '商品ID', quantity: '数量', qty: '数量', type: '类型', credit_limit: '信用额度', start_date: '开始日期', end_date: '结束日期', warehouse_id: '仓库', handler_id: '经手人', active: '启用', total_amount: '金额', pay_amount: '实收' };
+
   const API = {
     async req(method, path, body) {
       const opt = { method, headers: {} };
@@ -177,8 +250,16 @@
       if (body) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
       const url = path.startsWith('/api/') ? BASE + path : path;
       let r;
+      // 🔴 v94 离线兜底：已断网时写操作直接入队，不发起注定失败的请求
+      if (!navigator.onLine && OFFQ.want(method, path)) {
+        if (OFFQ.enqueue(method, path, body)) throw new Error('当前离线，已存入「离线同步」队列，恢复网络后可上传');
+      }
       try { r = await fetch(url, opt); }
-      catch (e) { throw new Error('无法连接服务器（' + (BASE || '当前站点') + '），请检查网络/服务是否可用'); }
+      catch (e) {
+        // 🔴 v94 弱网/断网导致网络层失败：写操作入队保留，读操作照旧报错
+        if (OFFQ.enqueue(method, path, body)) throw new Error('网络异常，操作已存入「离线同步」队列，恢复网络后可上传');
+        throw new Error('无法连接服务器（' + (BASE || '当前站点') + '），请检查网络/服务是否可用');
+      }
       let data = {};
       try { data = await r.json(); } catch (e) {}
       // 🔴 2026-10-17 修：登录类接口的 401 = 「密码错」，不是「登录态失效」。
@@ -797,8 +878,9 @@ if (d.trust_full) {
       else if (page === 'commission') await renderCommission();
       else if (page === 'admin') await renderAdmin();
       else if (page === 'me') await renderMe();
+      else if (page === 'sync') await renderSync();
     } catch (e) { $('#page').innerHTML = '<div class="err" style="padding:20px">' + esc(e.message) + '</div>'; }
-    loadTopStat();
+    if (CURRENT !== 'sync') loadTopStat();
   }
 
   // ---------- 我的欠款（仅客户账号，2026-10-18）----------
@@ -2123,6 +2205,120 @@ if (d.trust_full) {
     if (tip) toast(tip.replace('%n', idxs.length).replace('%v', v));
   }
 
+  // ===== 出库仓库 / 经手人（2026-11-16）=====
+  let SALE_WH = 0, SALE_HD = 0;
+  let WH_LIST = [], HD_LIST = [];
+  let WH_HD_LOADED = false;
+
+  async function loadWhHd(force) {
+    if (WH_HD_LOADED && !force) return;
+    try {
+      const [w, h] = await Promise.all([
+        API.req('GET', '/api/warehouses'),
+        API.req('GET', '/api/handlers')
+      ]);
+      WH_LIST = Array.isArray(w) ? w.filter(x => Number(x.active) === 1) : [];
+      HD_LIST = Array.isArray(h) ? h.filter(x => Number(x.active) === 1) : [];
+      WH_HD_LOADED = true;
+    } catch (e) {
+      WH_LIST = []; HD_LIST = [];
+    }
+  }
+  /** 在候选里挑一个：上次选过的 → 默认项 → 第一个 */
+  function pickOne(list, storeKey) {
+    const last = Number(localStorage.getItem(storeKey) || 0);
+    if (last && list.some(x => Number(x.id) === last)) return last;
+    const def = list.find(x => Number(x.is_default) === 1);
+    return def ? Number(def.id) : (list.length ? Number(list[0].id) : 0);
+  }
+  async function initSaleWH() {
+    const wsel = $('#sale-wh'), hsel = $('#sale-hd');
+    if (!wsel && !hsel) return;
+    await loadWhHd(false);
+    const opt = (list) => list.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
+    if (wsel) {
+      wsel.innerHTML = WH_LIST.length ? opt(WH_LIST) : '<option value="">（未设置仓库）</option>';
+      SALE_WH = pickOne(WH_LIST, 'erp_wh_id');
+      if (SALE_WH) wsel.value = String(SALE_WH);
+      wsel.onchange = () => { SALE_WH = Number(wsel.value) || 0; localStorage.setItem('erp_wh_id', String(SALE_WH)); };
+    }
+    if (hsel) {
+      hsel.innerHTML = HD_LIST.length ? opt(HD_LIST) : '<option value="">（未设置经手人）</option>';
+      SALE_HD = pickOne(HD_LIST, 'erp_hd_id');
+      if (SALE_HD) hsel.value = String(SALE_HD);
+      hsel.onchange = () => { SALE_HD = Number(hsel.value) || 0; localStorage.setItem('erp_hd_id', String(SALE_HD)); };
+    }
+  }
+
+
+  // ===== 仓库 / 经手人 管理（2026-11-16）=====
+  async function whHdList(kind, force) {
+    const path = kind === 'wh' ? '/api/warehouses' : '/api/handlers';
+    try { const r = await API.req('GET', path + (force ? '?t=' + Date.now() : '')); return Array.isArray(r) ? r : []; }
+    catch (e) { return []; }
+  }
+  function whRowHtml(kind, x) {
+    const badge = Number(x.is_default) === 1
+      ? '<span class="tag" style="background:#e8f1fa;color:#185fa5">默认</span>'
+      : '';
+    const off = Number(x.active) === 0
+      ? '<span class="tag" style="background:#f3f4f6;color:#8a8984">已停用</span>'
+      : '';
+    return `<div class="row between" style="align-items:center;padding:6px 0;border-bottom:1px solid var(--border)">
+      <div><b>${esc(x.name)}</b> ${badge} ${off}</div>
+      <div class="row" style="gap:6px">
+        ${Number(x.is_default) === 1 ? '' : `<button class="btn-sm gray" data-whhd-def="${kind}:${x.id}">设默认</button>`}
+        <button class="btn-sm gray" data-whhd-ren="${kind}:${x.id}" data-name="${esc(x.name)}">改名</button>
+        <button class="btn-sm ${Number(x.active) === 0 ? '' : 'danger'}" data-whhd-tog="${kind}:${x.id}:${Number(x.active) === 0 ? 1 : 0}">${Number(x.active) === 0 ? '启用' : '停用'}</button>
+        <button class="btn-sm danger" data-whhd-del="${kind}:${x.id}">删除</button>
+      </div></div>`;
+  }
+  async function renderWhHd() {
+    const whBox = $('#wh-list'), hdBox = $('#hd-list');
+    if (!whBox && !hdBox) return;
+    const [whs, hds] = await Promise.all([whHdList('wh', true), whHdList('hd', true)]);
+    if (whBox) whBox.innerHTML = whs.length ? whs.map(x => whRowHtml('wh', x)).join('') : '<div class="muted">还没有仓库</div>';
+    if (hdBox) hdBox.innerHTML = hds.length ? hds.map(x => whRowHtml('hd', x)).join('') : '<div class="muted">还没有经手人</div>';
+    WH_HD_LOADED = false;   // 让开单页下次重新拉
+    document.querySelectorAll('[data-whhd-def]').forEach(b => b.onclick = async () => {
+      const [k, id] = b.dataset.whhdDef.split(':');
+      try { await API.req('PUT', (k === 'wh' ? '/api/warehouses/' : '/api/handlers/') + id, { is_default: 1 }); toast('已设为默认'); renderWhHd(); }
+      catch (e) { toast(e.message); }
+    });
+    document.querySelectorAll('[data-whhd-ren]').forEach(b => b.onclick = async () => {
+      const [k, id] = b.dataset.whhdRen.split(':');
+      const nm = prompt('新名称：', b.dataset.name || '');
+      if (!nm || !nm.trim()) return;
+      try { await API.req('PUT', (k === 'wh' ? '/api/warehouses/' : '/api/handlers/') + id, { name: nm.trim() }); toast('已改名'); renderWhHd(); }
+      catch (e) { toast(e.message); }
+    });
+    document.querySelectorAll('[data-whhd-tog]').forEach(b => b.onclick = async () => {
+      const [k, id, act] = b.dataset.whhdTog.split(':');
+      try { await API.req('PUT', (k === 'wh' ? '/api/warehouses/' : '/api/handlers/') + id, { active: Number(act) }); toast(Number(act) ? '已启用' : '已停用'); renderWhHd(); }
+      catch (e) { toast(e.message); }
+    });
+    document.querySelectorAll('[data-whhd-del]').forEach(b => b.onclick = async () => {
+      const [k, id] = b.dataset.whhdDel.split(':');
+      if (!confirm('删除后不可恢复；若已被单据引用会改为停用。确认？')) return;
+      try {
+        const r = await API.req('DELETE', (k === 'wh' ? '/api/warehouses/' : '/api/handlers/') + id);
+        toast(r && r.deactivated ? ('已停用（有 ' + r.used + ' 张单据引用）') : '已删除');
+        renderWhHd();
+      } catch (e) { toast(e.message); }
+    });
+    const wa = $('#wh-add'), ha = $('#hd-add');
+    if (wa) wa.onclick = async () => {
+      const nm = ($('#wh-new').value || '').trim(); if (!nm) return toast('填仓库名称');
+      try { await API.req('POST', '/api/warehouses', { name: nm }); $('#wh-new').value = ''; toast('已新增'); renderWhHd(); }
+      catch (e) { toast(e.message); }
+    };
+    if (ha) ha.onclick = async () => {
+      const nm = ($('#hd-new').value || '').trim(); if (!nm) return toast('填经手人姓名');
+      try { await API.req('POST', '/api/handlers', { name: nm }); $('#hd-new').value = ''; toast('已新增'); renderWhHd(); }
+      catch (e) { toast(e.message); }
+    };
+  }
+
   async function renderSale() {
     await ensureSaleData(ME.role === 'customer' ? Number(sessionStorage.getItem('sale_store') || 0) || ME.customerId : 0);
     // 🔴 客户账号：只给自己门店下销售单。锁定门店、禁退货单、禁批量导入/改折扣。
@@ -2206,6 +2402,14 @@ if (d.trust_full) {
           <input type="file" id="sale-file" accept=".xlsx,.xlsm" class="hidden"/>
           <input type="file" id="sale-sync-file" accept=".xlsx,.xlsm" class="hidden"/>
         </div>
+        <div class="card sale-top-cell">
+          <label>出库仓库</label>
+          <select id="sale-wh" title="默认取设置里的默认仓库，可临时切换"></select>
+        </div>
+        <div class="card sale-top-cell">
+          <label>经手人</label>
+          <select id="sale-hd" title="默认取设置里的默认经手人，可临时切换"></select>
+        </div>
       </div>
       <div class="card">
         <label>添加商品</label>
@@ -2240,6 +2444,7 @@ if (d.trust_full) {
         <div class="row between" style="margin-top:10px"><span>${isReturnMode() ? '折后应退' : '折后应付'}</span><span id="sale-pay" style="color:var(--danger);font-weight:700">¥0.00</span></div>
       </div>
       <button class="btn-primary${ret ? ' danger' : ''}" id="sale-submit" style="margin-top:12px">${ret ? '提交退货单' : '提交开单'}</button>`;
+    await initSaleWH();
     const qdCard = $('#sale-quickdisc');
     if (qdCard && ME.role === 'customer') qdCard.classList.add('hidden');   // 折扣只能商家给
     $('#sale-mode') && $('#sale-mode').querySelectorAll('[data-mtype]').forEach(b => b.onclick = () => {
@@ -2365,8 +2570,8 @@ if (d.trust_full) {
       allProducts.forEach(p => { (custPrice[p.id] != null && custPrice[p.id] > 0 ? hist : rest).push(p); });
       list = hist.concat(rest);
       // 🔴 行内固定只显示前 8 项（历史优先重排后的前 8），全量走弹窗
-      list = list.slice(0, 8);
-      const nh = Math.min(hist.length, 8);
+      list = list.slice(0, 12);
+      const nh = Math.min(hist.length, 12);
       if (nh) hint += `<div class="muted" style="padding:2px 2px 6px;font-size:12px">
         <b style="color:var(--primary)">常买的前 ${nh} 项</b>已按本店历史成交价排在最前（该店有历史价 ${hist.length} 项 / 全部 ${allProducts.length} 项）</div>`;
     }
@@ -2387,11 +2592,19 @@ if (d.trust_full) {
       + (list.length ? list.map(p => {
         const r = priceFor(p.id);
         const histTag = r.from === 'store' ? '<span style="color:var(--primary);font-size:11px;margin-left:4px">上次价</span>' : '';
-        return `<div class="sale-item"><div class="info"><div class="nm">${highlight(p.name, kw)}${histTag}</div><div class="sub">${highlight(p.spec || '', kw)} · ¥${r.price}/${highlight(p.unit || '', kw)}</div></div><button class="btn-sm" data-add="${p.id}">+</button></div>`;
+        // 2026-11-16：带商品图（有图显示缩略图，无图显示占位块）
+        const thumb = p.image
+          ? `<img class="thumb" src="${esc(p.image)}" alt="" loading="lazy" data-img="${esc(p.image)}" data-name="${esc(p.name)}" title="点击看大图" onerror="this.classList.add('ph');this.removeAttribute('src')"/>`
+          : `<div class="thumb ph">📦</div>`;
+        return `<div class="sale-item">${thumb}<div class="info"><div class="nm">${highlight(p.name, kw)}${histTag}</div><div class="sub">${highlight(p.spec || '', kw)} · ¥${r.price}/${highlight(p.unit || '', kw)}</div></div><button class="btn-sm" data-add="${p.id}">+</button></div>`;
       }).join('') : '<div class="muted" style="padding:8px">无匹配商品（试试少输几个字，或用空格拆关键词）</div>')
       + (list.length && !kw ? `<div class="muted" style="padding:6px 2px 0;font-size:12px">显示 ${shown} / ${total} 项</div>` : '')
       + expander;
     box.querySelectorAll('[data-add]').forEach(b => b.onclick = () => addSaleItem(+b.dataset.add));
+    // 点图看大图：只绑在带 data-img 的缩略图上，不影响「+」按钮
+    box.querySelectorAll('[data-img]').forEach(img => {
+      img.onclick = (ev) => { ev.stopPropagation(); zoomImage(img.getAttribute('data-img')); };
+    });
     const br = $('#sale-browse-all');
     if (br) br.onclick = openProductPicker;
   }
@@ -2689,7 +2902,9 @@ if (d.trust_full) {
         customer_id: saleState.customer_id, items: salePayload(),
         discount: (ME.role === 'customer') ? 1 : discount,
         order_date: (ME.role === 'customer') ? todayISO() : order_date,
-        status: ret ? null : 'paid', type: ret ? 'return' : null
+        status: ret ? null : 'paid', type: ret ? 'return' : null,
+        warehouse_id: SALE_WH || null,
+        handler_id: SALE_HD || null
       });
       toast(ret ? ('退货单已生成 ' + d.order_no) : ('开单成功 ' + d.order_no));
       await openConfirm(d.order_id);
@@ -4978,7 +5193,8 @@ if (d.trust_full) {
       </div>`;
     if (!list.length) {
       box.innerHTML = head + '<div class="muted" style="padding:6px 0">暂无信任设备（登录时勾选「信任此设备」即可添加）</div>'
-        + selfUnbindHTML() + wireSelfUnbind(box);
+        + selfUnbindHTML();
+      wireSelfUnbind(box);
       return;
     }
     box.innerHTML = head + list.map(d => `
@@ -4990,7 +5206,8 @@ if (d.trust_full) {
       <div class="meta">有效期至 ${esc((d.expires_at || '').slice(0, 16))} ${d.expired ? '<span style="color:var(--danger)">（已过期）</span>' : ''}</div>
       </div>`).join('') +
       (list.length > 1 ? '<div class="row" style="gap:8px;margin-top:10px"><button class="btn-sm gray" id="td-clear" style="flex:1">解除其他所有设备</button></div>' : '') +
-      selfUnbindHTML() + wireSelfUnbind(box);
+      selfUnbindHTML();
+    wireSelfUnbind(box);
     box.querySelectorAll('[data-td]').forEach(b => b.onclick = async () => {
       if (!confirm('解除后，该设备需要重新输入密码登录。确认？')) return;
       try { await API.req('DELETE', '/api/trusted-devices/' + b.dataset.td); toast('已解除'); renderTrustedDevices(); }
@@ -5259,6 +5476,83 @@ if (d.trust_full) {
     });
   }
 
+  // ---------- 离线同步页（v94）：按板块卡片展示待上传操作，点击卡片展开详情 ----------
+  async function renderSync() {
+    const list = OFFQ.all();
+    const online = navigator.onLine;
+    const groups = {};
+    for (const op of list) { const m = OFFQ.modOf(op.path); (groups[m] = groups[m] || []).push(op); }
+    let html = '<div class="sync-wrap">';
+    html += `<div class="card" style="margin-bottom:10px"><div class="row between">
+      <div><div class="section-title">离线同步</div>
+      <div class="muted" style="font-size:12px">${list.length ? '共 ' + list.length + ' 条离线操作待上传' : '没有待同步的离线操作'}</div></div>
+      ${list.length && online ? '<button class="btn-sm" id="sync-all">全部上传</button>' : ''}</div>
+      ${list.length && !online ? '<div style="font-size:12px;margin-top:6px;color:#E24B4A">当前处于离线状态，恢复网络后才能上传</div>' : ''}</div>`;
+    if (!list.length) {
+      html += '<div class="card muted" style="padding:16px">断网时的商品/客户等修改会自动存入这里（上限 200 条），恢复网络后可逐条、按板块或全部上传。</div></div>';
+      $('#page').innerHTML = html; return;
+    }
+    for (const m of Object.keys(groups)) {
+      const ops = groups[m];
+      html += `<div class="card" style="margin-bottom:10px">
+        <div class="row between" style="margin-bottom:6px"><b>${m} · ${ops.length} 条</b>${online ? `<button class="btn-sm sync-group-btn" data-mod="${m}">上传此板块</button>` : ''}</div>`;
+      for (const op of ops) {
+        const act = OFFQ.ACT[op.method] || op.method;
+        const cls = op.method === 'POST' ? 'op-add' : (op.method === 'DELETE' ? 'op-del' : 'op-edit');
+        const d = new Date(op.ts);
+        const time = (d.getMonth() + 1) + '-' + d.getDate() + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+        html += `<div class="sync-op ${cls}" data-op="${op.id}">
+          <div class="row between"><span class="op-tag">${act}</span><span class="muted" style="font-size:11px">${time}</span></div>
+          <div style="font-size:13px;margin-top:4px">${esc(op.desc || op.path)}</div>
+          ${op.err ? '<div style="font-size:11px;color:#E24B4A;margin-top:4px">上次失败：' + esc(op.err) + '</div>' : ''}
+          <div class="op-detail" style="display:none"></div>
+          ${online ? `<div class="row" style="gap:8px;margin-top:8px"><button class="btn-sm op-retry" data-op="${op.id}">上传此条</button><button class="btn-sm danger op-drop" data-op="${op.id}">丢弃</button></div>` : ''}
+        </div>`;
+      }
+      html += '</div>';
+    }
+    html += '</div>';
+    $('#page').innerHTML = html;
+    const allBtn = $('#sync-all');
+    if (allBtn) allBtn.onclick = () => runSync();
+    $$('.sync-group-btn').forEach(b => b.onclick = () => {
+      runSync(OFFQ.all().filter(x => OFFQ.modOf(x.path) === b.dataset.mod).map(x => x.id));
+    });
+    $$('.sync-op').forEach(card => {
+      card.onclick = (ev) => {
+        if (ev.target.closest('button')) return;
+        const op = OFFQ.all().find(x => x.id === card.dataset.op);
+        if (!op) return;
+        const det = card.querySelector('.op-detail');
+        if (det.style.display === 'none') { det.innerHTML = opDetailHtml(op); det.style.display = 'block'; }
+        else det.style.display = 'none';
+      };
+    });
+    $$('.op-retry').forEach(b => b.onclick = () => runSync([b.dataset.op]));
+    $$('.op-drop').forEach(b => b.onclick = () => { OFFQ.drop(b.dataset.op); toast('已丢弃'); renderSync(); });
+  }
+  function opDetailHtml(op) {
+    const b = op.body;
+    if (!b || typeof b !== 'object') return '<div class="op-kv"><span>请求</span><span>' + esc(op.method + ' ' + op.path) + '</span></div>';
+    let rows = '';
+    for (const [k, v] of Object.entries(b)) {
+      const label = FIELD_ZH[k] || k;
+      const val = (v === null || v === undefined) ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+      rows += `<div class="op-kv"><span>${esc(label)}</span><span>${esc(val.slice(0, 60))}</span></div>`;
+    }
+    if (!rows) rows = '<div class="op-kv"><span>（无内容字段）</span><span></span></div>';
+    return '<div style="margin-top:8px;border-top:1px dashed #eee;padding-top:8px">' + rows + '</div>';
+  }
+  async function runSync(ids) {
+    if (!navigator.onLine) { toast('当前离线，无法上传'); return; }
+    toast('开始上传…');
+    try {
+      const r = await OFFQ.replay(ids);
+      toast('上传完成：成功 ' + r.ok + ' 条' + (r.fail ? '，失败 ' + r.fail + ' 条（已保留，可重试或丢弃）' : ''), 5000);
+    } catch (e) { toast('上传出错：' + e.message, 5000); }
+    renderSync();
+  }
+
   async function renderMe() {    const s = await API.req('GET', '/api/stats');
     const isBoss = ME.role === 'boss';
     $('#page').innerHTML = `
@@ -5273,6 +5567,10 @@ if (d.trust_full) {
           <div class="row between"><span class="muted">销售额</span><span style="font-weight:700;color:var(--danger)">${fmt(s.todaySales)}</span></div>
           <div class="row between" style="margin-top:6px"><span class="muted">订单数</span><span style="font-weight:700">${s.todayOrders}</span></div>
         </div>
+        <div class="card" style="margin-bottom:0"><div class="row between">
+          <div><div class="section-title">离线同步</div><div class="muted" style="font-size:12px">${OFFQ.count() ? OFFQ.count() + ' 条操作待上传（断网时自动保存）' : '断网时的操作会自动存入，恢复网络后上传'}</div></div>
+          <button class="btn-sm" id="offq-go">查看</button>
+        </div></div>
       </div>
       <div class="${isBoss ? 'me-cols' : 'me-cols me-single'}">
         <div class="me-col">
@@ -5323,7 +5621,7 @@ if (d.trust_full) {
         <button class="sec-head" type="button"><span class="sec-title">⚙️ 基础设置</span><span class="sec-arrow">▸</span></button>
         <div class="sec-body">
           <label>公司 / 店铺名称</label>
-          <div class="row" style="gap:8px"><input id="set-shop" value="${esc(SHOP)}"/><button class="btn-sm" id="set-shop-save" style="white-space:nowrap">保存</button></div>
+          <div class="row" style="gap:8px"><input id="set-shop" value="${esc(SHOP || TPL.shop_name || (ME.book && ME.book.name) || '')}"/><button class="btn-sm" id="set-shop-save" style="white-space:nowrap">保存</button></div>
           <div class="sub-title">🖨️ 打印模板</div>
           <label>小票标题（默认：销售小票）</label><input id="set-rtitle" value="${esc(TPL.receipt_title || '')}"/>
           <label style="margin-top:8px">小票页脚（默认：谢谢惠顾）</label><input id="set-rfooter" value="${esc(TPL.receipt_footer || '')}"/>
@@ -5349,6 +5647,21 @@ if (d.trust_full) {
           <input id="set-oldpwd" type="password" placeholder="旧密码" autocomplete="off" style="margin-bottom:8px"/>
           <input id="set-newpwd" type="password" placeholder="新密码（至少 4 位）" autocomplete="off"/>
           <button class="btn-primary" id="set-pwd-save" style="margin-top:10px">保存新密码</button>
+        </div>
+      </div>
+      <div class="collapse-sec" id="sec-whhd">
+        <button class="sec-head" type="button"><span class="sec-title">🏬 仓库 / 经手人</span><span class="sec-arrow">▸</span></button>
+        <div class="sec-body">
+          <div class="muted" style="font-size:12px;margin-bottom:8px">
+            开单时可在单据上选择；单据会记住当时的仓库与经手人（改名不影响历史单）。
+            被单据引用过的项不能删除，只能停用。
+          </div>
+          <label style="margin-top:4px">仓库</label>
+          <div class="row" style="gap:8px"><input id="wh-new" placeholder="新仓库名称，如 天河仓"/><button class="btn-sm" id="wh-add" style="white-space:nowrap">新增</button></div>
+          <div id="wh-list" style="margin-top:8px"></div>
+          <label style="margin-top:12px">经手人</label>
+          <div class="row" style="gap:8px"><input id="hd-new" placeholder="经手人姓名，如 李胜利"/><button class="btn-sm" id="hd-add" style="white-space:nowrap">新增</button></div>
+          <div id="hd-list" style="margin-top:8px"></div>
         </div>
       </div>
       <div class="collapse-sec" id="sec-fb">
@@ -5382,8 +5695,9 @@ if (d.trust_full) {
       </div>
         </div>
       </div>
-      <div class="card muted" style="font-size:12px">店铺：${esc(SHOP)}<br>数据存于服务器 SQLite（按套账隔离），本地不落盘。</div>`;
+      <div class="card muted" style="font-size:12px">店铺：${esc(SHOP || TPL.shop_name || (ME.book && ME.book.name) || '未设置')}<br>数据存于服务器 SQLite（按套账隔离），本地不落盘。</div>`;
     renderTrustedDevices();
+    renderWhHd();
     wireCollapse();
     if (isBoss) { renderBooks(); renderAccounts(); $('#set-bookadd').onclick = addBook; $('#set-joinpwd-save').onclick = saveJoinPwd; $('#set-joinpwd-clear').onclick = clearJoinPwd; $('#set-book-share').onclick = openBookShare; $('#set-book-del').onclick = openBookDelete; $('#acc-add').onclick = addAccount; }
     $('#set-shop-save').onclick = async () => {
@@ -5694,8 +6008,9 @@ if (d.trust_full) {
     const pay = o.payable != null ? o.payable : o.total;
     const isRet = (o.status === 'returned') || Number(o.total || 0) < 0;
     const dt = String(o.order_date || o.created_at || '').replace('T', ' ').slice(0, 16);
-    const handler = (TPL.receipt_handler || '').trim() || ((ME && ME.account && (ME.account.display_name || ME.account.username)) || '');
-    const warehouse = TPL.receipt_warehouse || '天河仓';
+    // 2026-11-16：优先用**单据上记录的**仓库/经手人，老单没有才回落设置
+    const handler = String(o.handler_name || '').trim() || (TPL.receipt_handler || '').trim() || ((ME && ME.account && (ME.account.display_name || ME.account.username)) || '');
+    const warehouse = o.warehouse_name || TPL.receipt_warehouse || '天河仓';
     return {
       shop: SHOP,
       doc_title: isRet ? '销售退货' : (tpl.title || '销售订单'),
@@ -5760,8 +6075,9 @@ if (d.trust_full) {
     // 单据类型：退货单固定「销售退货」，其余用模板/设置里的标题
     const docTitle = isRet ? '销售退货' : (tpl.title || TPL.receipt_title || '销售订单');
     const dt = String(o.order_date || o.created_at || '').replace('T', ' ').slice(0, 16);
-    const handler = (TPL.receipt_handler || '').trim() || ((ME && ME.account && (ME.account.display_name || ME.account.username)) || '');
-    const warehouse = TPL.receipt_warehouse || '天河仓';
+    // 2026-11-16：优先用**单据上记录的**仓库/经手人，老单没有才回落设置
+    const handler = String(o.handler_name || '').trim() || (TPL.receipt_handler || '').trim() || ((ME && ME.account && (ME.account.display_name || ME.account.username)) || '');
+    const warehouse = o.warehouse_name || TPL.receipt_warehouse || '天河仓';
     // 🔴 2026-10-15：DOM 版小票也改成模板驱动，与 ESC/POS / Canvas 预览三处完全同源。
     // 原来的 abs() 全删：退货单明细与合计一律原样透传负数。
     const rc = buildReceiptData(d, tpl);
@@ -5946,5 +6262,60 @@ if (d.trust_full) {
     // 打印模板库要在任何一次打单之前就绪
     if (window.ERPTpl) loadTplStore();
     boot(); initUpdateChecker();
+    initPTR();
   });
+
+  // ---------- 下拉刷新（v94）：各板块下拉重新拉数据，订单页除外 ----------
+  //   实现说明：监听 #page 滚动容器（scrollTop==0 时才允许下拉），
+  //   弹窗打开时不触发；指示器跟随手指（阻尼 0.45，上限 70px），松手超过阈值即 navigate(CURRENT) 重拉。
+  function initPTR() {
+    const EXCLUDE = new Set(['orders']);
+    const MAX = 70, THRESHOLD = 60;
+    let startY = 0, tracking = false, dist = 0, busy = false;
+    const pull = document.createElement('div');
+    pull.className = 'ptr-indicator';
+    pull.innerHTML = '<span class="ptr-spin"></span><span class="ptr-text">下拉刷新</span>';
+    document.body.appendChild(pull);
+    document.addEventListener('touchstart', (e) => {
+      if (busy || EXCLUDE.has(CURRENT) || e.touches.length !== 1) return;
+      if (document.querySelector('.modal-mask:not(.hidden), .modal:not(.hidden)')) return;
+      const p = $('#page');
+      if (!p || p.scrollTop > 0) return;
+      startY = e.touches[0].clientY; tracking = true; dist = 0;
+    }, { passive: true });
+    document.addEventListener('touchmove', (e) => {
+      if (!tracking || busy) return;
+      dist = e.touches[0].clientY - startY;
+      const p = $('#page');
+      if (dist <= 0 || (p && p.scrollTop > 0)) { pull.classList.remove('show'); pull.style.transform = ''; return; }
+      e.preventDefault();
+      const d = Math.min(MAX, dist * 0.45);
+      pull.classList.add('show');
+      pull.style.transform = 'translateY(' + Math.max(0, d - 40) + 'px)';
+      pull.querySelector('.ptr-text').textContent = d >= THRESHOLD ? '松开刷新' : '下拉刷新';
+    }, { passive: false });
+    document.addEventListener('touchend', async () => {
+      if (!tracking) return;
+      tracking = false;
+      const go = dist >= THRESHOLD;
+      if (!go) { pull.classList.remove('show'); pull.style.transform = ''; return; }
+      busy = true;
+      pull.classList.add('loading');
+      pull.querySelector('.ptr-text').textContent = '刷新中…';
+      pull.style.transform = 'translateY(6px)';
+      try { await navigate(CURRENT); } catch (e) {}
+      busy = false;
+      pull.classList.remove('show', 'loading');
+      pull.style.transform = '';
+    });
+    // 「设置 → 离线同步」入口（事件委托，renderMe 重渲染后无需重绑）
+    document.addEventListener('click', (e) => {
+      if (e.target.closest('#offq-go')) navigate('sync');
+    });
+    // 恢复网络提示
+    window.addEventListener('online', () => {
+      const n = OFFQ.count();
+      if (n) toast('网络已恢复，有 ' + n + ' 条离线操作待上传（设置 → 离线同步）', 6000);
+    });
+  }
 })();

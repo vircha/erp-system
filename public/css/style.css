@@ -1046,3 +1046,98 @@ mark{background:#fff2a8;color:inherit;padding:0 1px;border-radius:2px;}
 
 /* 双保险：即使上层还有别的宽度约束，商品表格自身也铺满可用宽度 */
 #page.page-products .erp-table{width:100%;}
+
+
+/* ========================= 开单页布局（2026-11-16 重写） =========================
+   教训：上一版用 grid + fr 布局，grid 的「内容最小宽度」会把最后一格挤出屏幕，
+   再叠 display:contents 让按钮变成 flex 子项被拉到超宽 —— 越改越乱。
+   这次改用 flex：flex 有 min-width:0 + flex-wrap，宽度可控、挤不下会换行而不是溢出。
+   ─────────────────────────────────────────────────────────────────────────── */
+
+/* 顶部：4 个字段一行 + 批量开单独占一行 */
+/* 田字布局：左 2×2 四格 + 右批量栏跨两行（2026-11-16）
+   🔴 用 minmax(0,1fr) 而不是 1fr —— 1fr 的最小宽度=内容最小宽度，
+      下拉框内容长了会把整行撑出屏幕（前面踩过）。 */
+.sale-top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 340px;
+  grid-template-rows:auto auto;gap:8px;align-items:stretch;margin-bottom:8px;}
+.sale-top>.card{margin:0;min-width:0;box-sizing:border-box;
+  display:flex;flex-direction:column;padding:6px 10px;}
+.sale-top>.card:nth-child(1){grid-column:1;grid-row:1;}   /* 客户 / 门店（左上）*/
+.sale-top>.card:nth-child(2){grid-column:2;grid-row:1;}   /* 下单日期（右上）*/
+/* 四格里的辅助说明隐藏：每格少一行字，整体矮 40px 左右 */
+.sale-top>.card>.muted{display:none;}
+.sale-top>.card:nth-child(4){grid-column:1;grid-row:2;}   /* 出库仓库（左下）*/
+.sale-top>.card:nth-child(5){grid-column:2;grid-row:2;}   /* 经手人（右下）*/
+
+/* 批量开单：放到右侧单独一栏（左边留 4 个选择项）2026-11-16 */
+.sale-top>.card:nth-child(3):not(.hidden){grid-column:3;grid-row:1 / span 2;
+  display:flex;flex-direction:column;justify-content:center;gap:8px;padding:10px;
+  border-left:2px solid #eceae3;}
+.sale-top>.card:nth-child(3)>.row{display:flex;flex-direction:column;gap:6px;margin:0;}
+.sale-top>.card:nth-child(3)>.row:first-child{flex-direction:row;align-items:center;justify-content:space-between;}
+.sale-top>.card:nth-child(3)>.muted{display:none;}
+/* 🔴 按钮自带内联 flex:1 1 0 → 不加 !important 会被拉满高度 */
+.sale-top>.card:nth-child(3) button{
+  flex:0 0 auto !important;width:100% !important;height:34px !important;
+  line-height:34px;padding:0 10px;font-size:13px;border-radius:8px;}
+/* 窄屏：右侧栏掉到下面并占满一行 */
+@media (max-width:880px){
+  .sale-top{grid-template-columns:minmax(0,1fr) minmax(0,1fr);}
+  .sale-top>.card:nth-child(3):not(.hidden){grid-column:1 / -1;grid-row:3;
+    border-left:none;border-top:2px solid #eceae3;}
+}
+@media (max-width:560px){
+  .sale-top{grid-template-columns:minmax(0,1fr);}
+  .sale-top>.card:nth-child(1){grid-column:1;grid-row:1;}
+  .sale-top>.card:nth-child(2){grid-column:1;grid-row:2;}
+  .sale-top>.card:nth-child(4){grid-column:1;grid-row:3;}
+  .sale-top>.card:nth-child(5){grid-column:1;grid-row:4;}
+  .sale-top>.card:nth-child(3):not(.hidden){grid-column:1;grid-row:5;}
+}
+
+/* 输入控件统一尺寸，避免文字被裁 */
+.sale-top select,.sale-top input[type=date]{
+  width:100%;max-width:100%;height:32px;line-height:30px;font-size:13px;
+  padding:0 8px;box-sizing:border-box;}
+
+/* 窄屏：客户占整行，日期/仓库/经手人两两一行 */
+@media (max-width:720px){
+  .sale-top>.card:nth-child(1){flex:1 0 100%;}
+  .sale-top>.card:nth-child(2),
+  .sale-top>.card:nth-child(4),
+  .sale-top>.card:nth-child(5){flex:1 1 46%;}
+}
+
+/* 商品结果：自适应多列 + 视口高度 */
+#sale-results{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));
+  gap:6px;max-height:min(54vh,540px);overflow-y:auto;align-content:start;}
+#sale-results>.muted,#sale-results>.sale-expand{grid-column:1/-1;}
+#sale-results .sale-item{margin:0;padding:7px 9px;min-width:0;gap:6px;overflow:hidden;}
+#sale-results .sale-item .info{min-width:0;}
+#sale-results .sale-item .info .nm{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#sale-results .sale-item .info .sub{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#sale-results .sale-item .btn-sm{flex:none;height:30px;line-height:1;padding:0 10px;}
+#sale-results .sale-item .thumb{width:34px;height:34px;flex:none;border-radius:6px;
+  object-fit:cover;background:#f1efe8;display:flex;align-items:center;justify-content:center;
+  font-size:15px;color:#b0aea6;overflow:hidden;}
+
+
+/* 商品图点击放大：复用全局 #img-zoom 看图器（2026-11-16） */
+#sale-results .sale-item .thumb[data-img]{cursor:zoom-in;}
+#sale-results .sale-item .thumb[data-img]:active{transform:scale(.96);}
+
+/* ===== v94 下拉刷新指示器 + 离线同步卡片 ===== */
+.ptr-indicator{position:fixed;top:-44px;left:50%;margin-left:-60px;width:132px;display:none;align-items:center;justify-content:center;gap:8px;background:#fff;border:1px solid var(--border);border-radius:20px;padding:8px 0;font-size:12px;color:var(--muted);z-index:98;box-shadow:0 2px 8px rgba(0,0,0,.08);}
+.ptr-indicator.show{display:flex;}
+.ptr-indicator .ptr-spin{width:14px;height:14px;border:2px solid #d9d9d9;border-top-color:var(--primary);border-radius:50%;flex:none;}
+.ptr-indicator.loading .ptr-spin{animation:ptr-rot .8s linear infinite;}
+@keyframes ptr-rot{to{transform:rotate(360deg);}}
+body{overscroll-behavior-y:contain;}
+.sync-op{border:1px solid var(--border);border-left:3px solid var(--primary);border-radius:10px;padding:10px 12px;margin-top:8px;background:#fafafa;cursor:pointer;}
+.sync-op.op-add{border-left-color:#07C160;}
+.sync-op.op-edit{border-left-color:#378ADD;}
+.sync-op.op-del{border-left-color:#FA5151;}
+.op-tag{font-size:11px;background:#fff;border:1px solid var(--border);border-radius:6px;padding:2px 8px;}
+.op-kv{display:flex;justify-content:space-between;font-size:12px;padding:3px 0;color:var(--text);}
+.op-kv span:first-child{color:var(--muted);flex:none;margin-right:12px;}
+.op-kv span:last-child{text-align:right;word-break:break-all;}
